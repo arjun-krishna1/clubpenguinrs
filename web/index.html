@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waddle Cove</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #12324f; color: #fff;
+    font-family: ui-rounded, "Arial Rounded MT Bold", "Trebuchet MS", system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+  canvas { width: min(calc(100vw - 16px), calc((100vh - 76px) * 1.6)); aspect-ratio: 960 / 600;
+    border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.45); background: #bfe6ff; touch-action: none; cursor: pointer; }
+  form { display: flex; gap: 8px; width: min(calc(100vw - 16px), calc((100vh - 76px) * 1.6)); }
+  input { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 10px 16px; border-radius: 999px;
+    border: 2px solid #16263a; outline: none; }
+  input:focus { border-color: #ffd23f; }
+  button { font: inherit; font-size: 16px; font-weight: 700; padding: 10px 22px; border-radius: 999px;
+    border: 2px solid #16263a; background: #3fae5a; color: #fff; cursor: pointer; }
+  #err { color: #ffd0d0; }
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="600"></canvas>
+<form id="f" autocomplete="off">
+  <input id="t" maxlength="70" aria-label="Chat">
+  <button>Send</button>
+</form>
+<div id="err"></div>
+<script>
+(async () => {
+  const W = 960, H = 600;
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const FONT = 'ui-rounded, "Arial Rounded MT Bold", "Trebuchet MS", system-ui, sans-serif';
+  const dec = new TextDecoder(), enc = new TextEncoder();
+  let wasm;
+  const str = (p, n) => dec.decode(new Uint8Array(wasm.memory.buffer, p, n));
+  const css = (c, a) => `rgba(${c >> 16 & 255},${c >> 8 & 255},${c & 255},${a})`;
+  const font = (size, bold) => `${bold ? 700 : 500} ${size}px ${FONT}`;
+  const paint = m => { if (m & 1) ctx.fill(); if (m & 2) ctx.stroke(); };
+  const SAVE_KEY = 'waddle-cove-save';
+
+  const env = {
+    js_set_fill: (c, a) => { ctx.fillStyle = css(c, a); },
+    js_set_stroke: (c, a, w) => { ctx.strokeStyle = css(c, a); ctx.lineWidth = w; },
+    js_fill_rect: (x, y, w, h) => ctx.fillRect(x, y, w, h),
+    js_round_rect: (x, y, w, h, r, m) => {
+      r = Math.max(0, Math.min(r, w / 2, h / 2));
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+      paint(m);
+    },
+    js_ellipse: (x, y, rx, ry, rot, m) => {
+      ctx.beginPath();
+      ctx.ellipse(x, y, Math.max(0, rx), Math.max(0, ry), rot, 0, Math.PI * 2);
+      paint(m);
+    },
+    js_begin: () => ctx.beginPath(),
+    js_move: (x, y) => ctx.moveTo(x, y),
+    js_line: (x, y) => ctx.lineTo(x, y),
+    js_quad: (cx, cy, x, y) => ctx.quadraticCurveTo(cx, cy, x, y),
+    js_close: () => ctx.closePath(),
+    js_paint: paint,
+    js_text: (p, n, x, y, size, align, bold) => {
+      ctx.font = font(size, bold);
+      ctx.textAlign = ['left', 'center', 'right'][align] || 'left';
+      ctx.fillText(str(p, n), x, y);
+    },
+    js_text_width: (p, n, size, bold) => { ctx.font = font(size, bold); return ctx.measureText(str(p, n)).width; },
+    js_save: () => ctx.save(),
+    js_restore: () => ctx.restore(),
+    js_translate: (x, y) => ctx.translate(x, y),
+    js_scale: (x, y) => ctx.scale(x, y),
+    js_rotate: a => ctx.rotate(a),
+    js_alpha: a => { ctx.globalAlpha = Math.max(0, Math.min(1, a)); },
+    js_storage_set: (p, n) => { try { localStorage.setItem(SAVE_KEY, str(p, n)); } catch (e) {} },
+    js_storage_get: (p, cap) => {
+      let s = '';
+      try { s = localStorage.getItem(SAVE_KEY) || ''; } catch (e) {}
+      const bytes = enc.encode(s).subarray(0, cap);
+      new Uint8Array(wasm.memory.buffer, p, bytes.length).set(bytes);
+      return bytes.length;
+    },
+    js_now: () => Date.now(),
+  };
+
+  try {
+    const bytes = await (await fetch('game.wasm')).arrayBuffer();
+    wasm = (await WebAssembly.instantiate(bytes, { env })).instance.exports;
+  } catch (e) {
+    document.getElementById('err').textContent = 'Could not load game.wasm - run ./build.sh and serve the web/ folder over HTTP. ' + e;
+    return;
+  }
+
+  // Crisp rendering on high-DPI screens; the game always draws in 960x600 units.
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const w = Math.round(canvas.clientWidth * dpr) || W;
+    canvas.width = w;
+    canvas.height = Math.round(w * H / W);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const pos = e => {
+    const r = canvas.getBoundingClientRect();
+    return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+  };
+  canvas.addEventListener('pointermove', e => wasm.pointer_move(...pos(e)));
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); wasm.pointer_down(...pos(e)); });
+
+  const input = document.getElementById('t');
+  const onKey = down => e => {
+    if (document.activeElement === input) return;
+    if (down && e.key === 'Enter') { input.focus(); e.preventDefault(); return; }
+    if ([37, 38, 39, 40, 65, 68, 83, 87].includes(e.keyCode)) { wasm.key(e.keyCode, down ? 1 : 0); e.preventDefault(); }
+  };
+  window.addEventListener('keydown', onKey(true));
+  window.addEventListener('keyup', onKey(false));
+
+  document.getElementById('f').addEventListener('submit', e => {
+    e.preventDefault();
+    const bytes = enc.encode(input.value).subarray(0, 256);
+    new Uint8Array(wasm.memory.buffer, wasm.input_buf(), bytes.length).set(bytes);
+    wasm.submit_text(bytes.length);
+    input.value = '';
+  });
+
+  wasm.init();
+  let last = performance.now(), title = -1;
+  function loop(now) {
+    const s = canvas.width / W;
+    ctx.setTransform(s, 0, 0, s, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.lineJoin = ctx.lineCap = 'round';
+    ctx.textBaseline = 'middle';
+    wasm.frame(now - last);
+    last = now;
+    const t = wasm.in_title();
+    if (t !== title) {
+      title = t;
+      input.placeholder = t ? 'Name your penguin, then press Enter' : 'Say something... (Enter to send)';
+      input.maxLength = t ? 14 : 70;
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
