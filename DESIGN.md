@@ -30,7 +30,7 @@ bottom 56px (y >= 544) is the action bar, so rooms use y < 544.
 web/index.html      JS host: canvas, input, localStorage, (WebSocket). No game logic.
 src/gfx.rs          Safe wrappers over the JS canvas imports. Shared drawing helpers.
 src/penguin.rs      Penguin avatar: walking, animations, bubbles, hats, drawing.
-src/rooms.rs        Room data + scenery: bounds, hotspots, props, residents, small talk.
+src/rooms/          Room data + scenery (one file per room): bounds, hotspots, props, residents, small talk.
 src/minigames/      `Minigame` trait, `create(id)` registry, one file per game.
 src/lib.rs          `Game` state machine (Title / World / Game), HUD, overlays, wasm exports.
 server/             (workstream A) optional multiplayer relay, separate Cargo package.
@@ -40,7 +40,9 @@ The wasm crate has **zero dependencies** and must stay that way (no wasm-bindgen
 everything crosses the boundary through the `extern "C"` imports in `gfx.rs` and
 the `#[no_mangle]` exports at the bottom of `lib.rs`.
 
-Build: `./build.sh` → `web/game.wasm`. Run: `python3 -m http.server -d web 8080`.
+Build: `./build.sh` → `web/game.wasm`. Run solo: `python3 -m http.server -d web 8080`.
+Run multiplayer: `cd server && cargo run --release` (serves `web/` and `/ws` on :8080).
+`server/` compiles `src/net.rs` via `#[path]`, so `net.rs` must not use `crate::` imports.
 
 ### Frozen contracts
 
@@ -60,7 +62,7 @@ call `hud(..)`. Minigame ids: `0` Fish Fling, `1` Sled Dash, `2` Cocoa Rush,
 
 **Save** — one `localStorage` string `name|color|hat|coins|owned_bitmask`.
 
-## Workstreams (disjoint file ownership — do not edit files you don't own)
+## Workstreams (all three merged; kept as a record of ownership boundaries)
 
 ### A. Multiplayer — owns `src/lib.rs`, `src/net.rs`, `web/index.html`, `server/`, `README.md`, `build.sh`
 Real penguins in rooms. A small Rust WebSocket server (`server/`, its own Cargo
