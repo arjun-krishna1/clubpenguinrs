@@ -87,7 +87,9 @@
       return bytes.length;
     },
     js_now: () => Date.now(),
+    js_net_send: (p, n) => { if (sock && sock.readyState === 1) sock.send(str(p, n)); },
   };
+  let sock = null;
 
   try {
     const bytes = await (await fetch('game.wasm')).arrayBuffer();
@@ -132,6 +134,7 @@
   });
 
   wasm.init();
+  connect();
   let last = performance.now(), title = -1;
   function loop(now) {
     const s = canvas.width / W;
@@ -150,6 +153,46 @@
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
+
+  // Multiplayer: the optional relay in server/ answers on /ws of the same host.
+  // With plain static hosting the first attempt fails once and we stay solo;
+  // after a connection has worked, drops are retried with backoff.
+  function connect() {
+    if (!/^https?:$/.test(location.protocol) || /[?&]offline\b/.test(location.search)) return;
+    let everOpen = false, delay = 1000, ping = 0;
+    const open = () => {
+      let ws;
+      try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'); }
+      catch (e) { return; }
+      sock = ws;
+      ws.onopen = () => {
+        everOpen = true;
+        delay = 1000;
+        wasm.net_open();
+        ping = setInterval(() => ws.readyState === 1 && ws.send('P'), 20000);
+      };
+      ws.onmessage = e => {
+        if (typeof e.data !== 'string') return;
+        const cap = wasm.net_buf_len();
+        for (const line of e.data.split('\n')) {
+          const bytes = enc.encode(line);
+          if (!bytes.length || bytes.length > cap) continue;
+          new Uint8Array(wasm.memory.buffer, wasm.net_buf(), bytes.length).set(bytes);
+          wasm.net_message(bytes.length);
+        }
+      };
+      ws.onerror = () => {};
+      ws.onclose = () => {
+        clearInterval(ping);
+        if (sock === ws) sock = null;
+        wasm.net_close();
+        if (!everOpen) return;
+        setTimeout(open, delay + Math.random() * 500);
+        delay = Math.min(delay * 2, 30000);
+      };
+    };
+    open();
+  }
 })();
 </script>
 </body>

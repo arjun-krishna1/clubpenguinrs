@@ -2,6 +2,7 @@
 //! The JS host only forwards input and exposes canvas drawing calls (see gfx.rs).
 mod gfx;
 mod minigames;
+mod net;
 mod penguin;
 mod rooms;
 
@@ -75,6 +76,12 @@ struct Game {
     splats: Vec<(f32, f32, f32)>,
     reply: Option<(f32, String)>,
     toast: (String, f32),
+    // multiplayer (net.rs); stays empty / false when there is no server
+    online: bool,
+    joined: bool,
+    synced: bool,
+    players: u32,
+    remotes: Vec<(u32, Penguin)>,
 }
 
 impl Game {
@@ -98,6 +105,7 @@ impl Game {
             color_idx, room: rooms::PLAZA, npcs: Vec::new(), pending: Act::None, coins, owned,
             mouse: (0.0, 0.0), mouse_moved: false, click: None, left: false, right: false, up: false, down: false,
             armed: false, balls: Vec::new(), splats: Vec::new(), reply: None, toast: (String::new(), 0.0),
+            online: false, joined: false, synced: false, players: 0, remotes: Vec::new(),
         }
     }
 
@@ -117,11 +125,18 @@ impl Game {
         self.reply = None;
         let b = rooms::bounds(room);
         self.npcs.clear();
-        for &(name, ci, hat) in rooms::residents(room) {
+        // when real penguins can be around, keep only a couple of residents for flavour
+        let residents = if self.online { 2 } else { usize::MAX };
+        for &(name, ci, hat) in rooms::residents(room).iter().take(residents) {
             let mut n = Penguin::new(name, self.rng.range(b.0 + 40.0, b.2 - 40.0), self.rng.range(b.1, b.3), COLORS[ci % COLORS.len()], hat);
             n.think = self.rng.range(0.5, 4.0);
             n.talk = self.rng.range(2.0, 12.0);
             self.npcs.push(n);
+        }
+        if self.joined {
+            net::send(&net::Up::Room(room as u8, x as i32, y as i32));
+            self.synced = false;
+            self.remotes.clear();
         }
     }
 
@@ -206,6 +221,7 @@ impl Game {
                 self.reply = None;
             }
         }
+        for (_, r) in self.remotes.iter_mut() { r.update(dt); }
         let mut i = 0;
         while i < self.balls.len() {
             self.balls[i].t += dt / 0.55;
@@ -256,6 +272,7 @@ impl Game {
         self.mode = Mode::World;
         let (x, y) = rooms::SPAWN[rooms::PLAZA];
         self.enter_room(rooms::PLAZA, x, y);
+        self.net_join();
         self.save();
         self.toast("Click anywhere to waddle. Explore the doors and signs!");
     }
@@ -264,6 +281,7 @@ impl Game {
         self.color_idx = i;
         self.me.color = COLORS[i];
         self.save();
+        self.net_look();
     }
 
     fn click_world(&mut self, p: (f32, f32)) {
@@ -275,11 +293,11 @@ impl Game {
             for (i, b) in BTNS.iter().enumerate() {
                 if inside(p, (b.1, BAR_Y + 8.0, b.2, 44.0)) {
                     match i {
-                        0 => self.me.play(Anim::Wave),
-                        1 => self.me.play(Anim::Dance),
+                        0 => { self.me.play(Anim::Wave); self.net_anim(1); }
+                        1 => { self.me.play(Anim::Dance); self.net_anim(2); }
                         2 => self.armed = !self.armed,
-                        3 => self.me.emote(1),
-                        4 => self.me.emote(2),
+                        3 => { self.me.emote(1); self.net(net::Up::Emote(1)); }
+                        4 => { self.me.emote(2); self.net(net::Up::Emote(2)); }
                         5 => self.overlay = Overlay::Wardrobe,
                         _ => self.overlay = Overlay::Map,
                     }
@@ -294,6 +312,8 @@ impl Game {
             if (p.0 - self.me.x).abs() > 1.0 { self.me.facing = (p.0 - self.me.x).signum(); }
             self.me.play(Anim::Wave);
             self.balls.push(Ball { x0: self.me.x + self.me.facing * 28.0, y0: self.me.y - 60.0, x1: p.0, y1: p.1, t: 0.0 });
+            self.net(net::Up::Move(self.me.x as i32, self.me.y as i32));
+            self.net(net::Up::Snow(p.0 as i32, p.1 as i32));
             return;
         }
         for h in rooms::hotspots(self.room) {
@@ -303,6 +323,7 @@ impl Game {
                     self.do_act(h.act);
                 } else {
                     self.me.go(h.walk.0, h.walk.1);
+                    self.net(net::Up::Move(h.walk.0 as i32, h.walk.1 as i32));
                     self.pending = h.act;
                 }
                 return;
@@ -310,6 +331,7 @@ impl Game {
         }
         let b = rooms::bounds(self.room);
         self.me.go(p.0.clamp(b.0, b.2), p.1.clamp(b.1, b.3));
+        self.net(net::Up::Move(self.me.tx as i32, self.me.ty as i32));
         self.pending = Act::None;
     }
 
@@ -336,6 +358,7 @@ impl Game {
                     self.toast("Not enough coins - play a minigame!");
                 }
                 self.save();
+                self.net_look();
             }
         } else {
             for i in 0..rooms::COUNT {
@@ -359,6 +382,7 @@ impl Game {
             Mode::World => {
                 let msg: String = s.chars().take(70).collect();
                 self.me.say(&msg);
+                self.net(net::Up::Chat(msg.clone()));
                 let low = msg.to_lowercase();
                 let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
                 let line = if has(&["hi", "hello", "hey", "sup"]) {
@@ -376,10 +400,127 @@ impl Game {
                 } else {
                     ["Haha!", "Cool!", "Brrr, totally.", "Waddle on!", "So true."][self.rng.pick(5)].to_string()
                 };
-                if !self.npcs.is_empty() { self.reply = Some((1.1 + self.rng.f(), line)); }
+                if !self.npcs.is_empty() && self.remotes.is_empty() { self.reply = Some((1.1 + self.rng.f(), line)); }
             }
             Mode::Game(_) => {}
         }
+    }
+
+    // ------------------------------------------------------- multiplayer
+
+    /// Sends a message if we are in the shared world.
+    fn net(&self, m: net::Up) {
+        if self.joined { net::send(&m); }
+    }
+
+    fn net_join(&mut self) {
+        if !self.online || matches!(self.mode, Mode::Title) { return; }
+        net::send(&net::Up::Join {
+            name: self.me.name.clone(), color: self.color_idx as u8, hat: self.me.hat,
+            room: self.room as u8, x: self.me.tx as i32, y: self.me.ty as i32,
+        });
+        self.joined = true;
+        self.synced = false;
+        self.remotes.clear();
+    }
+
+    fn net_look(&self) { self.net(net::Up::Look(self.color_idx as u8, self.me.hat)); }
+
+    /// Animations stop the penguin, so tell the others where it stopped first.
+    fn net_anim(&self, a: u8) {
+        self.net(net::Up::Move(self.me.x as i32, self.me.y as i32));
+        self.net(net::Up::Anim(a));
+    }
+
+    fn net_open(&mut self) {
+        self.online = true;
+        self.players = 0;
+        self.net_join();
+    }
+
+    fn net_close(&mut self) {
+        self.online = false;
+        self.joined = false;
+        self.synced = false;
+        self.remotes.clear();
+    }
+
+    fn net_message(&mut self, line: &str) {
+        use net::Down;
+        let Some(m) = Down::parse(line) else { return };
+        let b = rooms::bounds(self.room);
+        let clamp = |x: i32, y: i32| ((x as f32).clamp(b.0, b.2), (y as f32).clamp(b.1, b.3));
+        match m {
+            Down::Welcome(_) => {}
+            Down::Online(n) => self.players = n,
+            Down::Enter(r) => {
+                // the occupants that follow are in room `r`; ignore them unless that is where we are
+                self.synced = r as usize == self.room;
+                if self.synced { self.remotes.clear(); }
+            }
+            _ if !self.synced => {}
+            Down::Here { id, name, color, hat, x, y } => {
+                self.remotes.retain(|r| r.0 != id);
+                let (x, y) = clamp(x, y);
+                self.remotes.push((id, Penguin::new(&name, x, y, COLORS[color as usize % COLORS.len()], hat)));
+            }
+            Down::Gone(id) => self.remotes.retain(|r| r.0 != id),
+            Down::Look(id, c, h) => {
+                if let Some(p) = self.remote(id) {
+                    p.color = COLORS[c as usize % COLORS.len()];
+                    p.hat = h;
+                }
+            }
+            Down::Move(id, x, y) => {
+                let (x, y) = clamp(x, y);
+                if let Some(p) = self.remote(id) { p.go(x, y); }
+            }
+            Down::Chat(id, s) => {
+                if let Some(p) = self.remote(id) { p.say(&s); }
+            }
+            Down::Emote(id, e) => {
+                if let Some(p) = self.remote(id) { p.emote(e); }
+            }
+            Down::Anim(id, a) => {
+                if let Some(p) = self.remote(id) {
+                    settle(p);
+                    p.play(if a == 1 { Anim::Wave } else { Anim::Dance });
+                }
+            }
+            Down::Snow(id, x, y) => {
+                if let Some(p) = self.remote(id) {
+                    settle(p);
+                    let (x, y) = (x as f32, (y as f32).min(BAR_Y));
+                    if (x - p.x).abs() > 1.0 { p.facing = (x - p.x).signum(); }
+                    p.play(Anim::Wave);
+                    let ball = Ball { x0: p.x + p.facing * 28.0, y0: p.y - 60.0, x1: x, y1: y, t: 0.0 };
+                    self.balls.push(ball);
+                }
+            }
+        }
+    }
+
+    fn remote(&mut self, id: u32) -> Option<&mut Penguin> {
+        self.remotes.iter_mut().find(|r| r.0 == id).map(|r| &mut r.1)
+    }
+
+    /// Online / offline dot and player count, just right of the room name.
+    fn draw_net_badge(&self) {
+        let name_w = text_w(rooms::NAMES[self.room], 16.0, true) + 16.0 * 1.4;
+        let (label, dot) = if self.online {
+            (format!("{} online", self.players.max(1)), 0x4fd16b)
+        } else {
+            ("offline".to_string(), 0xa3b1c2)
+        };
+        let x = 480.0 + name_w / 2.0 + 8.0;
+        let w = text_w(&label, 13.0, true) + 34.0;
+        fill_a(0x16263a, 0.6);
+        rrect(x, 15.0, w, 26.0, 13.0);
+        fill(dot);
+        stroke(0xffffff, 1.5);
+        circ_s(x + 14.0, 28.0, 5.0);
+        fill(0xffffff);
+        text(&label, x + 25.0, 29.0, 13.0, L, true);
     }
 
     // -------------------------------------------------------------- draw
@@ -449,10 +590,12 @@ impl Game {
         order.push((self.me.y, 0));
         for (i, n) in self.npcs.iter().enumerate() { order.push((n.y, 1 + i)); }
         for (i, pr) in props.iter().enumerate() { order.push((pr.y, 1000 + i)); }
+        for (i, r) in self.remotes.iter().enumerate() { order.push((r.1.y, 2000 + i)); }
         order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
         for (_, id) in order {
             match id {
                 0 => self.me.draw(),
+                i if i >= 2000 => self.remotes[i - 2000].1.draw(),
                 i if i >= 1000 => rooms::draw_prop(&props[i - 1000]),
                 i => self.npcs[i - 1].draw(),
             }
@@ -482,6 +625,7 @@ impl Game {
             pill(h.label, x, y, if hot { 15.0 } else { 13.0 }, if hot { 0xffd23f } else { 0x1c5fc4 }, if hot { INK } else { 0xffffff }, 0.95);
         }
         for n in &self.npcs { n.draw_tags(false); }
+        for (_, r) in &self.remotes { r.draw_tags(false); }
         self.me.draw_tags(true);
 
         // HUD
@@ -491,6 +635,7 @@ impl Game {
         fill(0xffffff);
         text(&format!("{}", self.coins), 50.0, 29.0, 18.0, L, true);
         pill(rooms::NAMES[self.room], 480.0, 28.0, 16.0, 0x16263a, 0xffffff, 0.6);
+        self.draw_net_badge();
         fill(0x1f4e8c);
         rect(0.0, BAR_Y, W, H - BAR_Y);
         fill(0x2a66b3);
@@ -595,6 +740,12 @@ fn coin(x: f32, y: f32, r: f32) {
     circ(x - r * 0.25, y - r * 0.25, r * 0.3);
 }
 
+/// A remote penguin that is nearly where it was told to go snaps there, so an
+/// animation started right after a move plays on the right spot.
+fn settle(p: &mut Penguin) {
+    if (p.tx - p.x).abs() + (p.ty - p.y).abs() < 60.0 { p.place(p.tx, p.ty); }
+}
+
 // ------------------------------------------------------------ wasm exports
 
 thread_local! {
@@ -659,6 +810,33 @@ pub extern "C" fn submit_text(len: usize) {
     let bytes = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(INPUT) as *const u8, len.min(256)) };
     let s = String::from_utf8_lossy(bytes).into_owned();
     with_game(|g| g.submit_text(&s));
+}
+
+/// Buffer the host writes one incoming server line into before `net_message`.
+static mut NET_IN: [u8; net::MAX_LINE] = [0; net::MAX_LINE];
+
+#[no_mangle]
+pub extern "C" fn net_buf() -> *mut u8 { core::ptr::addr_of_mut!(NET_IN) as *mut u8 }
+
+/// Capacity of `net_buf` in bytes; the host drops longer lines.
+#[no_mangle]
+pub extern "C" fn net_buf_len() -> usize { net::MAX_LINE }
+
+/// The host's WebSocket connected.
+#[no_mangle]
+pub extern "C" fn net_open() { with_game(|g| g.net_open()); }
+
+/// The host's WebSocket closed or failed: back to solo play.
+#[no_mangle]
+pub extern "C" fn net_close() { with_game(|g| g.net_close()); }
+
+#[no_mangle]
+pub extern "C" fn net_message(len: usize) {
+    let bytes = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(NET_IN) as *const u8, len.min(net::MAX_LINE)) };
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        let s = s.to_string();
+        with_game(|g| g.net_message(&s));
+    }
 }
 
 /// 1 while the title screen is showing (the host uses it for the input hint).

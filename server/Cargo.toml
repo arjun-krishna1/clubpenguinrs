@@ -1,0 +1,12 @@
+[package]
+name = "waddle-cove-server"
+version = "0.1.0"
+edition = "2021"
+description = "Optional multiplayer relay for Waddle Cove; also serves ../web over HTTP."
+publish = false
+
+# Its own workspace root: the wasm game crate in the parent directory stays dependency-free.
+[workspace]
+
+[dependencies]
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
